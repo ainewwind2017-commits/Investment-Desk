@@ -1,0 +1,79 @@
+name: OKX public UTC candles
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '2,15 0 * * *'
+  push:
+    paths:
+      - '.github/workflows/okx-public-candles.yml'
+permissions:
+  contents: write
+concurrency:
+  group: okx-public-candles
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect and verify public candles
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, time, urllib.request, urllib.parse, math, pathlib
+          DAY = 86400000
+          now = lambda: dt.datetime.now(dt.timezone.utc)
+          end = int(now().timestamp()*1000)//DAY*DAY
+          urls = []
+          def page(cursor):
+              q = urllib.parse.urlencode(dict(instId="BTC-USDT",bar="1Dutc",limit=100,after=cursor))
+              for attempt in range(2):
+                  for host in ("openapi.okx.com","www.okx.com"):
+                      url = "https://"+host+"/api/v5/market/history-candles?"+q
+                      try:
+                          req = urllib.request.Request(url, headers={"User-Agent":"public-market-data/1.0","Cache-Control":"no-cache"})
+                          with urllib.request.urlopen(req,timeout=12) as res:
+                              obj = json.load(res)
+                          if obj.get("code") != "0": raise ValueError(obj.get("code"))
+                          raw = obj["data"]
+                          if not isinstance(raw,list) or not all(isinstance(r,list) and len(r)==9 for r in raw):
+                              raise ValueError("bad response")
+                          rows = sorted((r for r in raw if r[8]=="1"),key=lambda r:int(r[0]))
+                          if not rows or int(rows[-1][0])>=cursor: raise ValueError("bad page")
+                          urls.append(url)
+                          return rows
+                      except Exception as e:
+                          print(host, type(e).__name__, str(e)[:200], flush=True)
+                  time.sleep(2)
+              raise RuntimeError("OKX public API unavailable")
+          rows = []
+          for _ in range(6):
+              rows = page(int(rows[0][0]) if rows else end)+rows
+              if len(rows)>=500: break
+          rows=rows[-500:]
+          if [int(r[0]) for r in rows]!=list(range(end-500*DAY,end,DAY)):
+              raise ValueError("missing, duplicate or stale dates")
+          if not all(r[8]=="1" and math.isfinite(float(r[4])) and float(r[4])>0 for r in rows):
+              raise ValueError("invalid close")
+          first=now()
+          time.sleep(31)
+          check=page(end)[-1]
+          second=now()
+          if int(second.timestamp()*1000)//DAY*DAY!=end or check[0]!=rows[-1][0] or float(check[4])!=float(rows[-1][4]):
+              raise ValueError("recheck mismatch")
+          if (second-first).total_seconds()<30: raise ValueError("short recheck")
+          result=dict(instrument="BTC-USDT",bar="1Dutc",source_urls=urls,first_verified_utc=first.isoformat(),second_verified_utc=second.isoformat(),last_closed_utc=dt.datetime.fromtimestamp((end-DAY)/1000,dt.timezone.utc).date().isoformat(),raw_candles=rows,recheck_candle=check)
+          out=pathlib.Path("public-market-data/okx-btc-usdt-1dutc.json")
+          out.parent.mkdir(exist_ok=True)
+          out.write_text(json.dumps(result,separators=(",",":"))+"\n",encoding="utf-8")
+          print("PASS",result["last_closed_utc"],len(rows),flush=True)
+          PY
+      - name: Publish verified public snapshot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public-market-data/okx-btc-usdt-1dutc.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Update verified public OKX candles"
+          git push
