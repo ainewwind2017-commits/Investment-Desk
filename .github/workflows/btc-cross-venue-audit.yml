@@ -1,0 +1,170 @@
+name: Public BTC cross-venue data audit
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '12,24 0 * * *'
+    - cron: '45 1,9 * * *'
+  push:
+    paths:
+      - '.github/workflows/btc-cross-venue-audit.yml'
+permissions:
+  contents: write
+concurrency:
+  group: btc-cross-venue-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch independent public market sources
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, time, urllib.request, urllib.parse, math, statistics, pathlib, hashlib, zipfile, io, csv
+          UTC = dt.timezone.utc
+          DAY = 86400000
+          now = lambda: dt.datetime.now(UTC)
+          end = int(now().timestamp()*1000)//DAY*DAY
+          expected = list(range(end-500*DAY,end,DAY))
+          day = lambda t: dt.datetime.fromtimestamp(t/1000,UTC).date().isoformat()
+          report = {"schema":"BTC-PUBLIC-CROSSCHECK-1","as_of_utc":now().isoformat(),"expected_last_closed_utc":day(end-DAY),"policy":"Diagnostic only; never substitutes for OKX R3 data; no account data."}
+          def get(url):
+              req = urllib.request.Request(url,headers={"User-Agent":"public-market-audit/1.0","Cache-Control":"no-cache"})
+              with urllib.request.urlopen(req,timeout=10) as res:
+                  data = res.read(15000001)
+              if len(data)>15000000: raise ValueError("response too large")
+              return data
+          def ms(t):
+              t=int(t)
+              return t//1000 if t>=100000000000000 else t
+          def closes(rows):
+              out={}
+              for r in rows:
+                  t,c=ms(r[0]),float(r[4])
+                  if t in out or t%DAY or not math.isfinite(c) or c<=0: raise ValueError("invalid/duplicate daily row")
+                  if ms(r[6])!=t+DAY-1: raise ValueError("invalid close time")
+                  out[t]=c
+              return out
+          def signal(p):
+              e=p[0]
+              for x in p[1:]: e+=(x-e)*2/51
+              v=statistics.stdev(math.log(p[i])-math.log(p[i-1]) for i in range(len(p)-60,len(p)))*math.sqrt(365)
+              votes=sum(p[-1]>p[-1-k] for k in (30,90,365))
+              return dict(close=p[-1],ema50=e,vol60=v,votes=votes,target=votes/3*min(1,.30/max(v,1e-6)) if p[-1]>e else 0.0)
+          assert signal([100.0]*500)["target"]==0
+          assert signal([100*1.001**i for i in range(500)])["target"]==1
+          assert ms(1735689600000000)==1735689600000
+          def err(e): return type(e).__name__+": "+str(e)[:200]
+          def write():
+              out=pathlib.Path("public-market-data/btc-cross-venue-audit.json")
+              out.parent.mkdir(exist_ok=True)
+              out.write_text(json.dumps(report,separators=(",",":"),allow_nan=False)+"\n",encoding="utf-8")
+          okx={}
+          try:
+              j=json.loads(pathlib.Path("public-market-data/okx-btc-usdt-1dutc.json").read_text())
+              a=j["raw_candles"]
+              t1,t2=[dt.datetime.fromisoformat(j[k]) for k in ("first_verified_utc","second_verified_utc")]
+              ck=j["recheck_candle"]
+              if not (j["instrument"]=="BTC-USDT" and j["bar"]=="1Dutc" and j["last_closed_utc"]==day(end-DAY)
+                  and [int(r[0]) for r in a]==expected and all(r[8]=="1" and math.isfinite(float(r[4])) and float(r[4])>0 for r in a)
+                  and ck[0]==a[-1][0] and float(ck[4])==float(a[-1][4]) and ck[8]=="1"
+                  and (t2-t1).total_seconds()>=30 and t1.date()==t2.date()==now().date() and t2<=now()
+                  and all(u.startswith(("https://openapi.okx.com/api/v5/market/history-candles?","https://www.okx.com/api/v5/market/history-candles?")) for u in j["source_urls"]) and j["source_urls"]):
+                  raise ValueError("stale or invalid OKX snapshot")
+              okx={int(r[0]):float(r[4]) for r in a}
+              report["okx"]={"status":"PASS","signal":signal(list(okx.values())),"verified_utc":j["second_verified_utc"]}
+          except Exception as e: report["okx"]={"status":"FAIL","error":err(e)}
+          # Binance spot REST: 500 closed UTC candles, independent diagnostic signal only.
+          bn={}
+          try:
+              q=urllib.parse.urlencode(dict(symbol="BTCUSDT",interval="1d",startTime=expected[0],endTime=end-1,limit=500))
+              url="https://data-api.binance.vision/api/v3/klines?"+q
+              a=json.loads(get(url))
+              b=closes(a)
+              if sorted(b)!=expected: raise ValueError("missing/stale Binance REST daily candles")
+              first=now()
+              time.sleep(31)
+              q2=urllib.parse.urlencode(dict(symbol="BTCUSDT",interval="1d",startTime=end-DAY,endTime=end-1,limit=1))
+              url2="https://data-api.binance.vision/api/v3/klines?"+q2
+              check=closes(json.loads(get(url2)))
+              second=now()
+              if check!={end-DAY:b[end-DAY]} or first.date()!=second.date() or (second-first).total_seconds()<30 or int(second.timestamp()*1000)//DAY*DAY!=end: raise ValueError("Binance recheck mismatch")
+              bn=b
+              report["binance_rest"]={"status":"PASS","source_urls":[url,url2],"first_verified_utc":first.isoformat(),"second_verified_utc":second.isoformat(),"raw_candles":a,"signal":signal([bn[t] for t in expected])}
+          except Exception as e: report["binance_rest"]={"status":"FAIL","error":err(e)}
+          # Official archive checksum validation, rolling 500-day backup, reuse verified archive closes.
+          arc={}
+          old=pathlib.Path("public-market-data/btc-cross-venue-audit.json")
+          try:
+              if old.exists():
+                  saved=json.loads(old.read_text())["binance_archive"]
+                  for t,c in saved.get("closes",[]):
+                      t,c=int(t),float(c)
+                      if t in expected and math.isfinite(c) and c>0: arc[t]=c
+          except Exception: arc={}
+          archives=[]; errors=[]
+          def archive(kind,key):
+              url="https://data.binance.vision/data/spot/"+kind+"/klines/BTCUSDT/1d/BTCUSDT-1d-"+key+".zip"
+              blob=get(url)
+              digest=hashlib.sha256(blob).hexdigest()
+              if digest.lower()!=get(url+".CHECKSUM").decode().split()[0].lower(): raise ValueError("SHA256 mismatch")
+              with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                  names=[x for x in z.namelist() if x.endswith(".csv")]
+                  if len(names)!=1: raise ValueError("unexpected archive")
+                  rows=list(csv.reader(io.StringIO(z.read(names[0]).decode("utf-8-sig"))))
+              if rows and rows[0][0].lower().startswith("open"): rows=rows[1:]
+              a=closes(rows)
+              if any(not day(t).startswith(key) for t in a): raise ValueError("archive date mismatch")
+              for t,c in a.items():
+                  if t in expected: arc[t]=c
+              archives.append({"url":url,"sha256":digest,"rows":len(a)})
+          months=sorted({day(t)[:7] for t in expected if day(t)[:7]!=day(end)[:7]})
+          for month in months:
+              if any(t not in arc and day(t).startswith(month) for t in expected):
+                  try: archive("monthly",month)
+                  except Exception as e: errors.append({"month":month,"error":err(e)})
+          # Current month daily archives may lag; never fill missing days from REST.
+          for t in expected:
+              if t not in arc and day(t)[:7]==day(end)[:7]:
+                  try: archive("daily",day(t))
+                  except Exception as e: errors.append({"day":day(t),"error":err(e)})
+          overlap=sorted(set(arc)&set(bn))
+          report["binance_archive"]={"status":"PASS" if sorted(arc)==expected else "PARTIAL" if arc else "FAIL","count":len(arc),"last_available_utc":day(max(arc)) if arc else None,"closes":sorted(arc.items()),"new_checksum_verified_files":archives,"errors":errors,"rest_overlap":len(overlap),"rest_close_mismatches":sum(arc[t]!=bn[t] for t in overlap)}
+          # Coin Metrics is USD reference data; timestamps/price conventions are not OKX closes.
+          try:
+              url="https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?"+urllib.parse.urlencode(dict(assets="btc",metrics="PriceUSD",frequency="1d",start_time=day(expected[0]),end_time=day(end),page_size=1000))
+              j=json.loads(get(url))
+              points=[]
+              for r in j["data"]:
+                  if r.get("PriceUSD") is not None:
+                      t=dt.datetime.fromisoformat(r["time"].replace("Z","+00:00")); c=float(r["PriceUSD"])
+                      if t<=now() and math.isfinite(c) and c>0: points.append([t.isoformat(),c])
+              points.sort()
+              if not points or len({x[0] for x in points})!=len(points): raise ValueError("empty or duplicate reference data")
+              report["coin_metrics"]={"status":"AVAILABLE","source_url":url,"last_timestamp_utc":points[-1][0],"points":points,"note":"USD reference only; no R3 trading signal; provider timestamps retained."}
+          except Exception as e: report["coin_metrics"]={"status":"FAIL","error":err(e)}
+          both=sorted(set(okx)&set(bn))
+          if both:
+              diffs=[abs(bn[t]/okx[t]-1) for t in both]
+              so,sb=signal([okx[t] for t in expected]),signal([bn[t] for t in expected])
+              report["comparison"]={"status":"WATCH" if diffs[-1]>.01 or abs(so["target"]-sb["target"])>.03 else "PASS","overlap_days":len(both),"latest_abs_close_diff_pct":100*diffs[-1],"max_abs_close_diff_pct":100*max(diffs),"mean_abs_close_diff_pct":100*statistics.mean(diffs),"target_difference_pp":100*(sb["target"]-so["target"]),"thresholds":"Diagnostic: latest close difference >1% or target difference >3pp; not an R3 gate."}
+          else: report["comparison"]={"status":"UNAVAILABLE"}
+          if int(now().timestamp()*1000)//DAY*DAY!=end: raise ValueError("crossed UTC day")
+          report["finished_utc"]=now().isoformat()
+          write()
+          print(json.dumps({k:v.get("status") for k,v in report.items() if isinstance(v,dict)}),flush=True)
+          PY
+      - name: Publish isolated diagnostic snapshot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public-market-data/btc-cross-venue-audit.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Update independent public BTC data audit"
+          for i in 1 2 3; do
+            if git pull --rebase origin main && git push origin HEAD:main; then exit 0; fi
+            sleep 3
+          done
+          exit 1
