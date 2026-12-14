@@ -2,7 +2,8 @@ name: OKX public UTC candles
 on:
   workflow_dispatch:
   schedule:
-    - cron: '2,15 0 * * *'
+    - cron: '7,19,27 0 * * *'
+    - cron: '37 1,4,9 * * *'
   push:
     paths:
       - '.github/workflows/okx-public-candles.yml'
@@ -25,6 +26,29 @@ jobs:
           DAY = 86400000
           now = lambda: dt.datetime.now(dt.timezone.utc)
           end = int(now().timestamp()*1000)//DAY*DAY
+          # A scheduled retry is a no-op when today's verified snapshot is already present.
+          existing = pathlib.Path("public-market-data/okx-btc-usdt-1dutc.json")
+          if existing.exists():
+              try:
+                  saved = json.loads(existing.read_text(encoding="utf-8"))
+                  prior = saved["raw_candles"]
+                  first_saved = dt.datetime.fromisoformat(saved["first_verified_utc"])
+                  second_saved = dt.datetime.fromisoformat(saved["second_verified_utc"])
+                  latest = saved["recheck_candle"]
+                  expected = dt.datetime.fromtimestamp((end-DAY)/1000,dt.timezone.utc).date().isoformat()
+                  if (saved["instrument"] == "BTC-USDT" and saved["bar"] == "1Dutc"
+                      and saved["last_closed_utc"] == expected
+                      and [int(r[0]) for r in prior] == list(range(end-500*DAY,end,DAY))
+                      and all(r[8]=="1" and math.isfinite(float(r[4])) and float(r[4])>0 for r in prior)
+                      and latest[0]==prior[-1][0] and float(latest[4])==float(prior[-1][4]) and latest[8]=="1"
+                      and (second_saved-first_saved).total_seconds()>=30
+                      and int(first_saved.timestamp()*1000)//DAY*DAY==end
+                      and int(second_saved.timestamp()*1000)//DAY*DAY==end
+                      and second_saved<=now()):
+                      print("PASS already verified", expected, flush=True)
+                      raise SystemExit(0)
+              except (ValueError, KeyError, TypeError, IndexError, OSError):
+                  pass
           urls = []
           def page(cursor):
               q = urllib.parse.urlencode(dict(instId="BTC-USDT",bar="1Dutc",limit=100,after=cursor))
